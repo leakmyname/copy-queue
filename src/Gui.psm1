@@ -1,9 +1,10 @@
 ﻿<#
 CopyQueue GUI module.
 
-Kept deliberately small: pick one or more source folders, pick a destination
-folder, add the sources to the list, set concurrency and threads, press start.
-Verification and retries use the defaults in Core.psm1.
+Kept deliberately small: pick one or more source folders with the Windows
+folder dialog, pick a destination folder, add the sources to the list, set
+concurrency and threads, press start. Verification and retries use the
+defaults in Core.psm1.
 #>
 
 Set-StrictMode -Version Latest
@@ -13,6 +14,182 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 Import-Module (Join-Path $PSScriptRoot 'Core.psm1') -Force
+
+if (-not ('CopyQueue.NativeFolderDialog' -as [type])) {
+    <#
+    The .NET Framework FolderBrowserDialog cannot select several folders.
+    This uses the shell's IFileOpenDialog directly, which is the same dialog
+    Explorer shows. The thread must be an STA thread; the GUI already is one.
+    #>
+    Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace CopyQueue
+{
+    public static class NativeFolderDialog
+    {
+        [Flags]
+        private enum FileOpenDialogOptions : uint
+        {
+            PickFolders       = 0x20,
+            ForceFileSystem   = 0x40,
+            AllowMultiSelect  = 0x200,
+            PathMustExist     = 0x800,
+            NoChangeDir       = 0x8,
+        }
+
+        [ComImport]
+        [Guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7")]
+        private class FileOpenDialog { }
+
+        [ComImport]
+        [Guid("D57C7288-D4AD-4768-BE02-9D969532D960")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IFileOpenDialog
+        {
+            // IFileDialog methods, in exact vtable order.
+            [PreserveSig]
+            int Show(IntPtr parent);
+            void SetFileTypes(uint cFileTypes, IntPtr rgFilterSpec);
+            void SetFileTypeIndex(uint iFileType);
+            void GetFileTypeIndex(out uint piFileType);
+            void Advise(IntPtr pfde, out uint pdwCookie);
+            void Unadvise(uint dwCookie);
+            void SetOptions(FileOpenDialogOptions fos);
+            void GetOptions(out FileOpenDialogOptions pfos);
+            void SetDefaultFolder(IShellItem psi);
+            void SetFolder(IShellItem psi);
+            void GetFolder(out IShellItem ppsi);
+            void GetCurrentSelection(out IShellItem ppsi);
+            void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+            void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);
+            void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+            void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);
+            void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
+            void GetResult(out IShellItem ppsi);
+            void AddPlace(IShellItem psi, int fdap);
+            void SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string pszDefaultExtension);
+            void Close(int hr);
+            void SetClientGuid(ref Guid guid);
+            void ClearClientData();
+            void SetFilter(IntPtr pFilter);
+
+            // IFileOpenDialog methods.
+            void GetResults(out IShellItemArray ppenum);
+            void GetSelectedItems(out IShellItemArray ppsai);
+        }
+
+        [ComImport]
+        [Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IShellItem
+        {
+            void BindToHandler(IntPtr pbc, ref Guid rbhid, ref Guid riid, out IntPtr ppvOut);
+            void GetParent(out IShellItem ppsi);
+            void GetDisplayName(uint sigdnName, out IntPtr ppszName);
+            void GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
+            void Compare(IShellItem psi, uint hint, out int piOrder);
+        }
+
+        [ComImport]
+        [Guid("B63EA76D-1F85-456F-A19C-48159EFA858B")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IShellItemArray
+        {
+            void BindToHandler(IntPtr pbc, ref Guid rbhid, ref Guid riid, out IntPtr ppvOut);
+            void GetPropertyStore(int flags, ref Guid riid, out IntPtr ppv);
+            void GetPropertyDescriptionList(ref Guid keyType, ref Guid riid, out IntPtr ppv);
+            void GetAttributes(int dwAttribFlags, uint sfgaoMask, out uint psfgaoAttribs);
+            void GetCount(out uint pdwNumItems);
+            void GetItemAt(uint dwIndex, out IShellItem ppsi);
+            void EnumItems(out IntPtr ppenumShellItems);
+        }
+
+        private static FileOpenDialogOptions GetOptionBitsCore(bool multiple)
+        {
+            FileOpenDialogOptions options = 0;
+            options |= FileOpenDialogOptions.ForceFileSystem
+                    | FileOpenDialogOptions.PathMustExist
+                    | FileOpenDialogOptions.PickFolders
+                    | FileOpenDialogOptions.NoChangeDir;
+            if (multiple)
+            {
+                options |= FileOpenDialogOptions.AllowMultiSelect;
+            }
+            return options;
+        }
+
+        public static uint GetOptionBits(bool multiple)
+        {
+            return (uint)GetOptionBitsCore(multiple);
+        }
+
+        private static IFileOpenDialog CreateDialog(string title, bool multiple)
+        {
+            IFileOpenDialog dialog = (IFileOpenDialog)new FileOpenDialog();
+            dialog.SetTitle(title);
+
+            FileOpenDialogOptions options;
+            dialog.GetOptions(out options);
+            options |= GetOptionBitsCore(multiple);
+            dialog.SetOptions(options);
+            return dialog;
+        }
+
+        public static string[] Pick(string title, bool multiple, IntPtr owner)
+        {
+            IFileOpenDialog dialog = null;
+            try
+            {
+                dialog = CreateDialog(title, multiple);
+
+                int hr = dialog.Show(owner);
+                if (hr != 0)
+                {
+                    // ERROR_CANCELLED: the user closed the dialog.
+                    if (hr == unchecked((int)0x800704C7)) { return null; }
+                    throw new COMException("IFileOpenDialog.Show failed", hr);
+                }
+
+                IShellItemArray items;
+                dialog.GetResults(out items);
+                List<string> paths = new List<string>();
+                uint count;
+                items.GetCount(out count);
+                for (uint i = 0; i < count; i++)
+                {
+                    IShellItem item;
+                    items.GetItemAt(i, out item);
+                    IntPtr name;
+                    // SIGDN_FILESYSPATH = 0x80058000
+                    item.GetDisplayName(0x80058000, out name);
+                    if (name != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            paths.Add(Marshal.PtrToStringUni(name));
+                        }
+                        finally
+                        {
+                            Marshal.FreeCoTaskMem(name);
+                        }
+                    }
+                    if (item != null) { Marshal.ReleaseComObject(item); }
+                }
+                if (items != null) { Marshal.ReleaseComObject(items); }
+                return paths.ToArray();
+            }
+            finally
+            {
+                if (dialog != null) { Marshal.ReleaseComObject(dialog); }
+            }
+        }
+    }
+}
+'@
+}
 
 function Format-CqBytes {
     param([long] $Bytes)
@@ -92,163 +269,57 @@ function Format-CqMessage {
     }
 }
 
-function Get-CqCheckedFolderPaths {
+function Show-CqFolderDialog {
     <#
     .SYNOPSIS
-    Returns the checked folders in a source picker tree, keeping only the
-    outermost paths when both a folder and one of its children are checked.
+    Opens the Windows folder dialog. With -Multiple the user can select
+    several folders at once (Ctrl / Shift click), as in Explorer.
+    .DESCRIPTION
+    The dialog must be owned by the main window, otherwise it can end up
+    behind it. FolderBrowserDialog on .NET Framework 4.x has no multiselect,
+    so the COM IFileOpenDialog is used through a small C# helper.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)] [System.Windows.Forms.TreeView] $Tree)
+    param(
+        [switch] $Multiple,
+        [string] $Title = '选择文件夹',
+        [System.Windows.Forms.IWin32Window] $Owner
+    )
 
-    $selected = New-Object System.Collections.ArrayList
-    $stack = New-Object System.Collections.Stack
-    foreach ($node in $Tree.Nodes) { $stack.Push($node) }
-    while ($stack.Count -gt 0) {
-        $node = $stack.Pop()
-        if ($node.Checked -and $node.Tag) {
-            [void] $selected.Add((ConvertTo-CqPath ([string] $node.Tag)))
-        }
-        foreach ($child in $node.Nodes) { $stack.Push($child) }
-    }
-
-    $ordered = @($selected | Sort-Object { $_.Length })
-    $paths = New-Object System.Collections.ArrayList
-    foreach ($path in $ordered) {
-        $covered = $false
-        foreach ($kept in $paths) {
-            $prefix = ([string] $kept).TrimEnd('\', '/') + '\'
-            if ($path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-                $covered = $true
-                break
-            }
-        }
-        if (-not $covered) { [void] $paths.Add($path) }
-    }
-    return @($paths)
-}
-
-function New-CqSourcePicker {
-    <#
-    .SYNOPSIS
-    Builds a Chinese folder tree with check boxes. It lets one browse action
-    select several source folders without introducing batch-path input.
-    #>
-    [CmdletBinding()]
-    param()
-
-    $dialog = New-Object System.Windows.Forms.Form
-    $dialog.Text = '选择源文件夹（可多选）'
-    $dialog.Size = New-Object System.Drawing.Size(560, 520)
-    $dialog.StartPosition = 'CenterParent'
-    $dialog.MinimizeBox = $false
-    $dialog.MaximizeBox = $false
-    $dialog.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
-
-    $tree = New-Object System.Windows.Forms.TreeView
-    $tree.Dock = 'Fill'
-    $tree.CheckBoxes = $true
-    $tree.ShowLines = $true
-    $tree.ShowPlusMinus = $true
-    $tree.ShowRootLines = $true
-    $tree.HideSelection = $false
-    $tree.FullRowSelect = $true
-    $dialog.Controls.Add($tree)
-
-    foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
-        if (-not $drive.IsReady) { continue }
-        $node = New-Object System.Windows.Forms.TreeNode($drive.Name)
-        $node.Tag = $drive.RootDirectory.FullName
-        $placeholder = New-Object System.Windows.Forms.TreeNode('...')
-        $placeholder.Name = 'cq-placeholder'
-        [void] $node.Nodes.Add($placeholder)
-        [void] $tree.Nodes.Add($node)
-    }
-
-    $tree.Add_BeforeExpand({
-        $node = $_.Node
-        if ($node.Nodes.Count -eq 1 -and $node.Nodes[0].Name -eq 'cq-placeholder') {
-            $node.Nodes.Clear()
-            try {
-                $directories = @([System.IO.Directory]::GetDirectories([string] $node.Tag) | Sort-Object)
-            }
-            catch {
-                $directories = @()
-            }
-            foreach ($directory in $directories) {
-                $child = New-Object System.Windows.Forms.TreeNode([System.IO.Path]::GetFileName($directory))
-                $child.Tag = $directory
-                $placeholder = New-Object System.Windows.Forms.TreeNode('...')
-                $placeholder.Name = 'cq-placeholder'
-                [void] $child.Nodes.Add($placeholder)
-                [void] $node.Nodes.Add($child)
-            }
-        }
-    })
-
-    $bottom = New-Object System.Windows.Forms.Panel
-    $bottom.Dock = 'Bottom'
-    $bottom.Height = 48
-    $dialog.Controls.Add($bottom)
-
-    $btnCancel = New-Object System.Windows.Forms.Button
-    $btnCancel.Text = '取消'
-    $btnCancel.Size = New-Object System.Drawing.Size(88, 30)
-    $btnCancel.Location = New-Object System.Drawing.Point(374, 9)
-    $btnCancel.Anchor = 'Top,Right'
-    $bottom.Controls.Add($btnCancel)
-
-    $btnOk = New-Object System.Windows.Forms.Button
-    $btnOk.Text = '确定'
-    $btnOk.Size = New-Object System.Drawing.Size(80, 30)
-    $btnOk.Location = New-Object System.Drawing.Point(468, 9)
-    $btnOk.Anchor = 'Top,Right'
-    $bottom.Controls.Add($btnOk)
-
-    $dialog.AcceptButton = $btnOk
-    $dialog.CancelButton = $btnCancel
-    $dialog.Tag = @{
-        Tree     = $tree
-        Selected = @()
-    }
-
-    $btnOk.Add_Click({
-        $form = $this.FindForm()
-        $selection = @(Get-CqCheckedFolderPaths -Tree $form.Tag.Tree)
-        if ($selection.Count -eq 0) {
-            [void] [System.Windows.Forms.MessageBox]::Show(
-                '请至少勾选一个文件夹。',
-                '选择源文件夹',
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Information
-            )
-            return
-        }
-        $form.Tag.Selected = $selection
-        $form.DialogResult = [System.Windows.Forms.DialogResult]::OK
-    })
-
-    $btnCancel.Add_Click({
-        $this.FindForm().DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-    })
-
-    return $dialog
-}
-
-function Show-CqSourcePicker {
-    [CmdletBinding()]
-    param()
-
-    $dialog = New-CqSourcePicker
+    $handle = if ($Owner) { $Owner.Handle } else { [IntPtr]::Zero }
+    $paths = $null
+    $unavailable = $false
     try {
-        if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-            return @($dialog.Tag.Selected)
+        $paths = [CopyQueue.NativeFolderDialog]::Pick($Title, $Multiple.IsPresent, $handle)
+    }
+    catch {
+        $unavailable = $true
+    }
+    if ($unavailable) {
+        # The native dialog is unavailable (for example in a service session)
+        # so the classic dialog is used instead. It can only pick one folder.
+        $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dialog.Description = $Title
+        try {
+            if ($dialog.ShowDialog($Owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+                $paths = @($dialog.SelectedPath)
+            }
+            else {
+                return @()
+            }
         }
-        return @()
+        finally {
+            $dialog.Dispose()
+        }
     }
-    finally {
-        $dialog.Dispose()
+    if ($null -eq $paths) { return @() }
+    if ($null -eq $paths) { return @() }
+    $result = @()
+    foreach ($path in $paths) {
+        $value = ConvertTo-CqPath ([string] $path)
+        if (-not [string]::IsNullOrWhiteSpace($value)) { $result += $value }
     }
+    return @($result)
 }
 
 function New-CqForm {
@@ -271,7 +342,7 @@ function New-CqForm {
 
     $top = New-Object System.Windows.Forms.Panel
     $top.Dock = 'Top'
-    $top.Height = 126
+    $top.Height = 152
     $form.Controls.Add($top)
 
     # --- 源文件夹 ------------------------------------------------------------
@@ -285,7 +356,10 @@ function New-CqForm {
 
     $txtSource = New-Object System.Windows.Forms.TextBox
     $txtSource.Location = New-Object System.Drawing.Point(88, 12)
-    $txtSource.Size = New-Object System.Drawing.Size(560, 24)
+    $txtSource.Size = New-Object System.Drawing.Size(560, 46)
+    $txtSource.Multiline = $true
+    $txtSource.WordWrap = $false
+    $txtSource.ScrollBars = 'Both'
     $txtSource.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
     $txtSource.BackColor = [System.Drawing.Color]::White
     $top.Controls.Add($txtSource)
@@ -301,12 +375,12 @@ function New-CqForm {
     $lblTarget.Text = '目标文件夹'
     $lblTarget.AutoSize = $false
     $lblTarget.Size = New-Object System.Drawing.Size(72, 22)
-    $lblTarget.Location = New-Object System.Drawing.Point(10, 50)
+    $lblTarget.Location = New-Object System.Drawing.Point(10, 76)
     $lblTarget.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
     $top.Controls.Add($lblTarget)
 
     $txtTarget = New-Object System.Windows.Forms.TextBox
-    $txtTarget.Location = New-Object System.Drawing.Point(88, 48)
+    $txtTarget.Location = New-Object System.Drawing.Point(88, 74)
     $txtTarget.Size = New-Object System.Drawing.Size(560, 24)
     $txtTarget.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
     $txtTarget.BackColor = [System.Drawing.Color]::White
@@ -314,14 +388,14 @@ function New-CqForm {
 
     $btnPickTarget = New-Object System.Windows.Forms.Button
     $btnPickTarget.Text = '浏览...'
-    $btnPickTarget.Location = New-Object System.Drawing.Point(654, 46)
+    $btnPickTarget.Location = New-Object System.Drawing.Point(654, 72)
     $btnPickTarget.Size = New-Object System.Drawing.Size(86, 28)
     $top.Controls.Add($btnPickTarget)
 
     # --- 操作按钮 ------------------------------------------------------------
     $btnAdd = New-Object System.Windows.Forms.Button
     $btnAdd.Text = '添加到列表'
-    $btnAdd.Location = New-Object System.Drawing.Point(88, 86)
+    $btnAdd.Location = New-Object System.Drawing.Point(88, 112)
     $btnAdd.Size = New-Object System.Drawing.Size(110, 30)
     $top.Controls.Add($btnAdd)
 
@@ -329,7 +403,7 @@ function New-CqForm {
     $lblConc.Text = '同时复制任务数'
     $lblConc.AutoSize = $false
     $lblConc.Size = New-Object System.Drawing.Size(100, 22)
-    $lblConc.Location = New-Object System.Drawing.Point(216, 90)
+    $lblConc.Location = New-Object System.Drawing.Point(216, 116)
     $lblConc.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
     $top.Controls.Add($lblConc)
 
@@ -337,7 +411,7 @@ function New-CqForm {
     $numConcurrency.Minimum = 1
     $numConcurrency.Maximum = 16
     $numConcurrency.Value = 2
-    $numConcurrency.Location = New-Object System.Drawing.Point(322, 88)
+    $numConcurrency.Location = New-Object System.Drawing.Point(322, 114)
     $numConcurrency.Size = New-Object System.Drawing.Size(64, 24)
     $top.Controls.Add($numConcurrency)
 
@@ -345,7 +419,7 @@ function New-CqForm {
     $lblThreads.Text = '线程数'
     $lblThreads.AutoSize = $false
     $lblThreads.Size = New-Object System.Drawing.Size(56, 22)
-    $lblThreads.Location = New-Object System.Drawing.Point(398, 90)
+    $lblThreads.Location = New-Object System.Drawing.Point(398, 116)
     $lblThreads.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
     $top.Controls.Add($lblThreads)
 
@@ -353,32 +427,32 @@ function New-CqForm {
     $numThreads.Minimum = 1
     $numThreads.Maximum = 64
     $numThreads.Value = 4
-    $numThreads.Location = New-Object System.Drawing.Point(460, 88)
+    $numThreads.Location = New-Object System.Drawing.Point(460, 114)
     $numThreads.Size = New-Object System.Drawing.Size(58, 24)
     $top.Controls.Add($numThreads)
 
     $btnStart = New-Object System.Windows.Forms.Button
     $btnStart.Text = '开始复制'
-    $btnStart.Location = New-Object System.Drawing.Point(528, 86)
+    $btnStart.Location = New-Object System.Drawing.Point(528, 112)
     $btnStart.Size = New-Object System.Drawing.Size(110, 30)
     $top.Controls.Add($btnStart)
 
     $btnStop = New-Object System.Windows.Forms.Button
     $btnStop.Text = '停止'
-    $btnStop.Location = New-Object System.Drawing.Point(646, 86)
+    $btnStop.Location = New-Object System.Drawing.Point(646, 112)
     $btnStop.Size = New-Object System.Drawing.Size(90, 30)
     $btnStop.Enabled = $false
     $top.Controls.Add($btnStop)
 
     $btnClear = New-Object System.Windows.Forms.Button
     $btnClear.Text = '清空列表'
-    $btnClear.Location = New-Object System.Drawing.Point(744, 86)
+    $btnClear.Location = New-Object System.Drawing.Point(744, 112)
     $btnClear.Size = New-Object System.Drawing.Size(110, 30)
     $top.Controls.Add($btnClear)
 
     $btnRemove = New-Object System.Windows.Forms.Button
     $btnRemove.Text = '移除选中'
-    $btnRemove.Location = New-Object System.Drawing.Point(862, 86)
+    $btnRemove.Location = New-Object System.Drawing.Point(862, 112)
     $btnRemove.Size = New-Object System.Drawing.Size(110, 30)
     $top.Controls.Add($btnRemove)
 
@@ -419,6 +493,7 @@ function New-CqForm {
     $bottom.Controls.Add($log)
 
     $form.Tag = @{
+        Form        = $form
         Source      = $txtSource
         Target      = $txtTarget
         Concurrency = $numConcurrency
@@ -441,8 +516,8 @@ function Add-CqSourceRow {
     <#
     .SYNOPSIS
     Adds one job to the list. A job can carry several source folders; they
-    are all copied into the same destination. Target may be empty while the
-    user is still picking folders.
+    are all copied into the same destination. The destination is frozen when
+    the row is added; an empty target refuses the row.
     #>
     [CmdletBinding()]
     param(
@@ -464,6 +539,7 @@ function Add-CqSourceRow {
     }
     if ($sources.Count -eq 0) { return $false }
     if ($null -eq $Target) { $Target = '' }
+    if ([string]::IsNullOrWhiteSpace($Target)) { return $false }
 
     $existing = @{}
     foreach ($row in $Ui.Grid.Rows) {
@@ -484,6 +560,36 @@ function Add-CqSourceRow {
     $row.Cells['Destination'].Value = $preview.Destination
     $row.Cells['Status'].Value = Format-CqStatus 'Pending'
     return $true
+}
+
+function Set-CqSourceSelection {
+    <#
+    .SYNOPSIS
+    Puts picked source folders into the source box. Nothing is added to the
+    task list here; the user presses 添加到列表 after choosing the target.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [object] $Ui,
+        [Parameter(Mandatory)] [string[]] $Path
+    )
+
+    $paths = @()
+    $seen = @{}
+    foreach ($item in @($Path)) {
+        if ($null -eq $item) { continue }
+        $value = ConvertTo-CqPath ([string] $item)
+        if ([string]::IsNullOrWhiteSpace($value)) { continue }
+        $key = $value.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $paths += $value
+    }
+    if ($paths.Count -eq 0) { return 0 }
+
+    $Ui.Source.Text = ($paths -join "`r`n")
+    $Ui.Log.AppendText("已选择 $($paths.Count) 个源文件夹，设置目标文件夹后点「添加到列表」。`r`n")
+    return $paths.Count
 }
 
 function Update-CqGrid {
@@ -529,11 +635,6 @@ function Start-CqQueueRun {
         [string] $RobocopyPath
     )
 
-    $target = $Ui.Target.Text.Trim()
-    if ([string]::IsNullOrWhiteSpace($target)) {
-        throw '请先选择目标文件夹。'
-    }
-
     $tasks = @($Ui.Grid.Rows | Where-Object { $_.Tag } | ForEach-Object { $_.Tag })
     if ($tasks.Count -eq 0) {
         throw '请先添加要复制的源文件夹。'
@@ -547,7 +648,7 @@ function Start-CqQueueRun {
     $id = 0
     foreach ($task in $tasks) {
         $id += 1
-        $job = New-CqJob -Id $id -Source $task.Sources -DestinationRoot $target -Options $options
+        $job = New-CqJob -Id $id -Source $task.Sources -DestinationRoot $task.DestinationRoot -Options $options
         [void] $state.Jobs.Add($job)
     }
 
@@ -629,44 +730,44 @@ function Initialize-CqWindow {
 
     $ui.PickSource.Add_Click({
         $ui = $global:CqUi
-        $paths = @(Show-CqSourcePicker)
+        # Fill the source box only. The task is created when the user presses
+        # 添加到列表, after the destination has been chosen.
+        $paths = @(Show-CqFolderDialog -Multiple -Title '选择源文件夹（可按住 Ctrl 或 Shift 多选）' -Owner $ui.Form)
         if ($paths.Count -eq 0) { return }
-        # All picked folders become one task: they are copied into the same
-        # destination folder.
-        if (Add-CqSourceRow -Ui $ui -Source $paths -Target $ui.Target.Text.Trim()) {
-            $ui.Source.Text = ''
-            $ui.Log.AppendText("已添加一个任务，包含 $($paths.Count) 个源文件夹。`r`n")
-        }
-        else {
-            $ui.Log.AppendText("这些源文件夹已经在列表里了。`r`n")
-        }
+        [void] (Set-CqSourceSelection -Ui $ui -Path $paths)
     })
 
     $ui.PickTarget.Add_Click({
         $ui = $global:CqUi
-        $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-        $dialog.Description = '选择目标文件夹'
-        if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-            $ui.Target.Text = $dialog.SelectedPath
-        }
+        $paths = @(Show-CqFolderDialog -Title '选择目标文件夹' -Owner $ui.Form)
+        if ($paths.Count -eq 0) { return }
+        $ui.Target.Text = $paths[0]
     })
 
     $ui.Add.Add_Click({
         $ui = $global:CqUi
-        $source = $ui.Source.Text.Trim()
-        if ([string]::IsNullOrWhiteSpace($source)) {
+        $target = $ui.Target.Text.Trim()
+        if ([string]::IsNullOrWhiteSpace($target)) {
+            $ui.Log.AppendText("请先选择目标文件夹。`r`n")
+            return
+        }
+        $sources = @(($ui.Source.Text -split "[`r`n；;]+") | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($sources.Count -eq 0) {
             $ui.Log.AppendText("请先选择源文件夹。`r`n")
             return
         }
-        if (-not (Test-Path -LiteralPath $source -PathType Container)) {
-            $ui.Log.AppendText("源文件夹不存在：$source`r`n")
+        $missing = @($sources | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Container) })
+        if ($missing.Count -gt 0) {
+            $ui.Log.AppendText("源文件夹不存在：$($missing -join '；')`r`n")
             return
         }
-        if (Add-CqSourceRow -Ui $ui -Source $source -Target $ui.Target.Text.Trim()) {
+        # The destination is frozen into the row here; later edits to the
+        # destination box only affect tasks added afterwards.
+        if (Add-CqSourceRow -Ui $ui -Source $sources -Target $target) {
             $ui.Source.Text = ''
         }
         else {
-            $ui.Log.AppendText("这个源文件夹已经在列表里了：$source`r`n")
+            $ui.Log.AppendText("这些源文件夹已经在列表里了。`r`n")
         }
     })
 
@@ -680,17 +781,6 @@ function Initialize-CqWindow {
     $ui.Clear.Add_Click({
         $ui = $global:CqUi
         $ui.Grid.Rows.Clear()
-    })
-
-    $ui.Target.Add_TextChanged({
-        $ui = $global:CqUi
-        $target = $ui.Target.Text.Trim()
-        foreach ($row in $ui.Grid.Rows) {
-            if (-not $row.Tag) { continue }
-            $job = New-CqJob -Source $row.Tag.Sources -DestinationRoot $target
-            $row.Tag = $job
-            $row.Cells['Destination'].Value = $job.Destination
-        }
     })
 
     $ui.Start.Add_Click({
@@ -798,9 +888,8 @@ function Start-CqGui {
 Export-ModuleMember -Function @(
     'Format-CqBytes'
     'New-CqGrid'
-    'Get-CqCheckedFolderPaths'
-    'New-CqSourcePicker'
-    'Show-CqSourcePicker'
+    'Show-CqFolderDialog'
+    'Set-CqSourceSelection'
     'New-CqForm'
     'Add-CqSourceRow'
     'Update-CqGrid'

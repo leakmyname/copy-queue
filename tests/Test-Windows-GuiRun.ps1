@@ -122,6 +122,31 @@ try {
     Assert-True (-not (Test-Path (Join-Path $multiTarget 'src_1'))) 'no folder named after the source'
     $multiForm.Dispose()
 
+    Write-Host 'each task keeps its own destination'
+    $frozenTargetA = Join-Path $work 'frozen_target_a'
+    $frozenTargetB = Join-Path $work 'frozen_target_b'
+    $frozenSrcA = Join-Path $work 'frozen_src_a'
+    $frozenSrcB = Join-Path $work 'frozen_src_b'
+    foreach ($p in @($frozenTargetA, $frozenTargetB, $frozenSrcA, $frozenSrcB)) {
+        New-Item -ItemType Directory -Path $p -Force | Out-Null
+    }
+    [System.IO.File]::WriteAllText((Join-Path $frozenSrcA 'only_a.bin'), 'aaa')
+    [System.IO.File]::WriteAllText((Join-Path $frozenSrcB 'only_b.bin'), 'bbb')
+    $frozenForm = New-CqForm
+    $frozenUi = $frozenForm.Tag
+    [void] (Add-CqSourceRow -Ui $frozenUi -Source $frozenSrcA -Target $frozenTargetA)
+    [void] (Add-CqSourceRow -Ui $frozenUi -Source $frozenSrcB -Target $frozenTargetB)
+    # Changing the destination box afterwards must not move the existing tasks.
+    $frozenUi.Target.Text = $frozenTargetB
+    $frozenRunner = Start-CqQueueRun -Ui $frozenUi
+    $frozenState = Wait-CqQueueRun -Runner $frozenRunner -Ui $frozenUi -TimeoutSeconds 600
+    Assert-Equal (@($frozenState.Jobs).Count) 2 'two tasks queued'
+    Assert-Equal $frozenState.Jobs[0].Destination $frozenTargetA 'first task copied to its own target'
+    Assert-Equal $frozenState.Jobs[1].Destination $frozenTargetB 'second task copied to its own target'
+    Assert-True (Test-Path (Join-Path $frozenTargetA 'only_a.bin')) 'first task file is in the first target'
+    Assert-True (Test-Path (Join-Path $frozenTargetB 'only_b.bin')) 'second task file is in the second target'
+    $frozenForm.Dispose()
+
     $form.Dispose()
 }
 finally {
